@@ -1,3 +1,5 @@
+import { logRequest } from './request-log.js';
+
 const BASE_URL = 'https://www.familysearch.org';
 
 export class FamilySearchSessionError extends Error {
@@ -97,20 +99,29 @@ export class FamilySearchSessionClient {
       }
     }
 
-    const response = await fetch(url, {
-      headers: {
-        Accept: 'application/json',
-        Cookie: this.cookieHeader(),
-        Referer: 'https://www.familysearch.org/en/',
-        'User-Agent': BROWSER_USER_AGENT,
-      },
-    });
+    const started = Date.now();
+    const logPath = url.pathname;
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        headers: {
+          Accept: 'application/json',
+          Cookie: this.cookieHeader(),
+          Referer: 'https://www.familysearch.org/en/',
+          'User-Agent': BROWSER_USER_AGENT,
+        },
+      });
+    } catch (error) {
+      logRequest({ path: logPath, params, ms: Date.now() - started, error: String(error) });
+      throw error;
+    }
 
     const text = await response.text();
     let data: unknown;
     try {
       data = text ? JSON.parse(text) : {};
     } catch {
+      logRequest({ path: logPath, params, status: response.status, ms: Date.now() - started, error: text.slice(0, 300) });
       throw new FamilySearchSessionError(
         `Invalid JSON response (${response.status}) from ${path}: ${text.slice(0, 200)}`,
         response.status,
@@ -118,12 +129,23 @@ export class FamilySearchSessionClient {
     }
 
     if (!response.ok) {
-      const message =
-        typeof data === 'object' &&
-        data !== null &&
-        ('message' in data ? String((data as { message?: string }).message) : JSON.stringify(data));
-      throw new FamilySearchSessionError(message || `Request failed with status ${response.status}`, response.status);
+      const bodyMessage =
+        typeof data === 'object' && data !== null && 'message' in data
+          ? String((data as { message?: string }).message)
+          : text.trim();
+      // An empty error body used to surface as "{}"; report the HTTP status instead.
+      const message = bodyMessage
+        ? `HTTP ${response.status}: ${bodyMessage.slice(0, 300)}`
+        : `HTTP ${response.status} ${response.statusText || ''}`.trim();
+      logRequest({ path: logPath, params, status: response.status, ms: Date.now() - started, error: message });
+      throw new FamilySearchSessionError(message, response.status);
     }
+
+    const results =
+      typeof data === 'object' && data !== null && 'results' in data
+        ? Number((data as { results?: number }).results)
+        : undefined;
+    logRequest({ path: logPath, params, status: response.status, ms: Date.now() - started, results });
 
     if (
       typeof data === 'object' &&
