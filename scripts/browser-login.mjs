@@ -135,15 +135,42 @@ async function main() {
   });
 
   const page = context.pages()[0] || (await context.newPage());
-  await page.goto('https://www.familysearch.org/en/');
+  // familysearch.org lädt laufend Tracker nach; "load" wird oft nie erreicht -> nur bis DOMContentLoaded warten
+  await page.goto('https://www.familysearch.org/en/', { waitUntil: 'domcontentloaded', timeout: 60000 });
 
-  try {
-    await page.waitForFunction(isLoggedInScript, undefined, { timeout: 5 * 60 * 1000 });
-  } catch {
+  // Login erkennen: localStorage-Schlüssel oder /platform/users/current antwortet mit einem Nutzer
+  // (fssessionid allein reicht nicht, das Cookie bekommen auch anonyme Besucher). Alle Tabs prüfen.
+  const deadline = Date.now() + 5 * 60 * 1000;
+  let loggedIn = false;
+  while (!loggedIn && Date.now() < deadline) {
+    for (const p of context.pages()) {
+      try {
+        if (!p.url().startsWith('https://www.familysearch.org')) continue;
+        if (await p.evaluate(isLoggedInScript)) {
+          loggedIn = true;
+          break;
+        }
+        const ok = await p.evaluate(async () => {
+          const r = await fetch('/platform/users/current', { headers: { Accept: 'application/json' }, credentials: 'include' });
+          return r.ok && Boolean((await r.json()).users?.[0]);
+        });
+        if (ok) {
+          loggedIn = true;
+          break;
+        }
+      } catch {
+        // Seite navigiert gerade
+      }
+    }
+    if (!loggedIn) await new Promise((r) => setTimeout(r, 3000));
+  }
+  if (!loggedIn) {
     console.error('Timed out waiting for login.');
     await context.close();
     process.exit(1);
   }
+  await page.goto('https://www.familysearch.org/en/', { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+  await page.waitForTimeout(3000);
 
   const user = await readLoggedInUser(page);
   const cookies = await context.cookies(['https://www.familysearch.org']);
