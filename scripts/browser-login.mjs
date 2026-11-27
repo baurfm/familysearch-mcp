@@ -50,65 +50,34 @@ function saveConfig(config) {
   writeFileSync(configPath, JSON.stringify(config, null, 2));
 }
 
-// True once the page shows a signed-in user. FamilySearch has stored the user under
-// several localStorage keys over time: the older '<prefix>-v3-user' object, and newer
-// keys that contain the CIS id ('cis.user.XXXX-XXXX', 'segment/users/cis.user.XXXX-XXXX-...').
-function isLoggedInScript() {
-  const keys = Object.keys(localStorage);
-  const legacyKey = keys.find((key) => key.endsWith('-v3-user'));
-  if (legacyKey) {
-    try {
-      if (JSON.parse(localStorage.getItem(legacyKey) || '{}').user?.cisId) {
-        return true;
-      }
-    } catch {
-      // ignore malformed entry and fall through to the newer keys
-    }
-  }
-  return keys.some((key) => /(^|\/)cis\.user\.[A-Z0-9]{4}-[A-Z0-9]{3,4}/.test(key));
+// Signed-in user of the page, or null. Only /platform/users/current counts: stale localStorage entries in the
+// persistent profile ('-v3-user', 'cis.user.*') and an fssessionid cookie (anonymous visitors get one too)
+// survive an expired session and must not be taken as a login. The platform API needs the session as Bearer.
+function currentUserScript() {
+  return (async () => {
+    const sid = document.cookie.match(/(?:^|;\s*)fssessionid=([^;]+)/)?.[1];
+    if (!sid) return null;
+    const response = await fetch('/platform/users/current', {
+      headers: { Accept: 'application/x-fs-v1+json', Authorization: `Bearer ${sid}` },
+      credentials: 'include',
+    });
+    if (!response.ok) return null;
+    const user = (await response.json()).users?.[0];
+    return user ? { displayName: user.displayName || user.contactName || 'FamilySearch user', personId: user.personId || '' } : null;
+  })();
 }
 
-function readLoggedInUser(page) {
-  return page.evaluate(async () => {
-    const keys = Object.keys(localStorage);
-    const legacyKey = keys.find((key) => key.endsWith('-v3-user'));
-    if (legacyKey) {
-      try {
-        const user = JSON.parse(localStorage.getItem(legacyKey) || '{}').user;
-        if (user?.cisId) {
-          return {
-            displayName: user.displayName || user.contactName || 'FamilySearch user',
-            personId: user.personId || '',
-          };
-        }
-      } catch {
-        // fall through to the platform API
-      }
-    }
-
-    // Newer site versions no longer keep displayName/personId in localStorage; ask the
-    // platform API for the current user (same-origin request, uses the session cookie).
+async function readLoggedInUser(context) {
+  for (const p of context.pages()) {
     try {
-      const response = await fetch('/platform/users/current', {
-        headers: { Accept: 'application/json' },
-        credentials: 'include',
-      });
-      if (response.ok) {
-        const user = (await response.json()).users?.[0];
-        if (user) {
-          return {
-            displayName: user.displayName || user.contactName || 'FamilySearch user',
-            personId: user.personId || '',
-          };
-        }
-      }
+      if (!p.url().startsWith('https://www.familysearch.org')) continue;
+      const user = await p.evaluate(currentUserScript);
+      if (user) return user;
     } catch {
-      // fall through
+      // page is navigating or was closed
     }
-
-    const cisKey = keys.find((key) => /(^|\/)cis\.user\./.test(key));
-    return cisKey ? { displayName: 'FamilySearch user', personId: '' } : null;
-  });
+  }
+  return null;
 }
 
 async function main() {
@@ -138,41 +107,23 @@ async function main() {
   // familysearch.org lädt laufend Tracker nach; "load" wird oft nie erreicht -> nur bis DOMContentLoaded warten
   await page.goto('https://www.familysearch.org/en/', { waitUntil: 'domcontentloaded', timeout: 60000 });
 
-  // Login erkennen: localStorage-Schlüssel oder /platform/users/current antwortet mit einem Nutzer
-  // (fssessionid allein reicht nicht, das Cookie bekommen auch anonyme Besucher). Alle Tabs prüfen.
+  // Login erkennen (alle Tabs), Abbruch wenn der Nutzer das Fenster schliesst.
+  let closed = false;
+  context.on('close', () => {
+    closed = true;
+  });
   const deadline = Date.now() + 5 * 60 * 1000;
-  let loggedIn = false;
-  while (!loggedIn && Date.now() < deadline) {
-    for (const p of context.pages()) {
-      try {
-        if (!p.url().startsWith('https://www.familysearch.org')) continue;
-        if (await p.evaluate(isLoggedInScript)) {
-          loggedIn = true;
-          break;
-        }
-        const ok = await p.evaluate(async () => {
-          const r = await fetch('/platform/users/current', { headers: { Accept: 'application/json' }, credentials: 'include' });
-          return r.ok && Boolean((await r.json()).users?.[0]);
-        });
-        if (ok) {
-          loggedIn = true;
-          break;
-        }
-      } catch {
-        // Seite navigiert gerade
-      }
-    }
-    if (!loggedIn) await new Promise((r) => setTimeout(r, 3000));
+  let user = null;
+  while (!user && !closed && Date.now() < deadline) {
+    user = await readLoggedInUser(context);
+    if (!user) await new Promise((r) => setTimeout(r, 3000));
   }
-  if (!loggedIn) {
-    console.error('Timed out waiting for login.');
-    await context.close();
+  if (!user) {
+    console.error(closed ? 'Browser window was closed before login.' : 'Timed out waiting for login.');
+    await context.close().catch(() => {});
     process.exit(1);
   }
-  await page.goto('https://www.familysearch.org/en/', { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
-  await page.waitForTimeout(3000);
 
-  const user = await readLoggedInUser(page);
   const cookies = await context.cookies(['https://www.familysearch.org']);
   const cookieHeader = cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join('; ');
   const sessionCookie = cookies.find((cookie) => cookie.name === 'fssessionid');

@@ -23,12 +23,24 @@ const sessionClient = new FamilySearchSessionClient({
 
 const persistConfig = () => saveConfig(config);
 
+// config.json may be rewritten by `npm run login` or another session while this server runs. Re-read it on
+// every tool call so that later saves never write stale cookies back over a fresh session.
+function reloadConfig(): void {
+  config = loadConfig();
+  sessionClient.setSession(config.sessionId || '', config.fsAnid, config.cookies);
+}
+
+function fail(text: string) {
+  return { content: [{ type: 'text' as const, text }], isError: true };
+}
+
 const server = new McpServer({
   name: 'familysearch',
   version: '2.0.0',
 });
 
 function isAuthenticated(): boolean {
+  reloadConfig();
   return sessionClient.isAuthenticated();
 }
 
@@ -74,18 +86,15 @@ server.tool(
   },
   async ({ cookies, sessionId, fsAnid }: { cookies?: string; sessionId?: string; fsAnid?: string }) => {
     if (!cookies && !sessionId) {
-      return {
-        content: [{ type: 'text', text: 'Provide either cookies (full string, recommended) or sessionId.' }],
-      };
+      return fail('Provide either cookies (full string, recommended) or sessionId.');
     }
 
+    reloadConfig();
+    const previous = { ...config };
     applySessionCookies(cookies || '', sessionId, fsAnid);
 
     try {
-      const user = await sessionClient.validateSession({
-        displayName: config.userDisplayName,
-        personId: config.userPersonId,
-      });
+      const user = await sessionClient.validateSession();
       config.userDisplayName = user.displayName;
       config.userPersonId = user.personId;
       persistConfig();
@@ -99,12 +108,10 @@ server.tool(
         ],
       };
     } catch (error) {
-      config.cookies = '';
-      config.sessionId = '';
-      persistConfig();
-      return {
-        content: [{ type: 'text', text: `Session validation failed: ${formatError(error)}` }],
-      };
+      // Keep the previously saved (possibly still valid) session: roll back client and config, save nothing.
+      config = previous;
+      sessionClient.setSession(config.sessionId || '', config.fsAnid, config.cookies);
+      return fail(`Session validation failed (previous session kept): ${formatError(error)}`);
     }
   },
 );
@@ -132,18 +139,11 @@ server.tool(
         });
       });
     } catch (error) {
-      return {
-        content: [{ type: 'text', text: `Browser login failed: ${formatError(error)}` }],
-      };
+      return fail(`Browser login failed: ${formatError(error)}`);
     }
 
-    config = loadConfig();
-    sessionClient.setSession(config.sessionId, config.fsAnid, config.cookies);
-
     if (!isAuthenticated()) {
-      return {
-        content: [{ type: 'text', text: 'Browser login did not save a session cookie.' }],
-      };
+      return fail('Browser login did not save a session cookie.');
     }
 
     return {
@@ -163,10 +163,7 @@ server.tool('get-current-user', 'Get information about the currently authenticat
   }
 
   try {
-    const user = await sessionClient.validateSession({
-      displayName: config.userDisplayName,
-      personId: config.userPersonId,
-    });
+    const user = await sessionClient.validateSession();
     config.userDisplayName = user.displayName;
     config.userPersonId = user.personId;
     persistConfig();
@@ -180,9 +177,7 @@ server.tool('get-current-user', 'Get information about the currently authenticat
       ],
     };
   } catch (error) {
-    return {
-      content: [{ type: 'text', text: `Error fetching user info: ${formatError(error)}` }],
-    };
+    return fail(`Error fetching user info: ${formatError(error)}`);
   }
 });
 
@@ -220,7 +215,7 @@ server.tool(
         content: [{ type: 'text', text: `Found ${persons.length} matching records:\n\n${resultsText}` }],
       };
     } catch (error) {
-      return { content: [{ type: 'text', text: `Error searching persons: ${formatError(error)}` }] };
+      return fail(`Error searching persons: ${formatError(error)}`);
     }
   },
 );
@@ -250,7 +245,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return { content: [{ type: 'text', text: `Error fetching person details: ${formatError(error)}` }] };
+      return fail(`Error fetching person details: ${formatError(error)}`);
     }
   },
 );
@@ -278,7 +273,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return { content: [{ type: 'text', text: `Error fetching ancestors: ${formatError(error)}` }] };
+      return fail(`Error fetching ancestors: ${formatError(error)}`);
     }
   },
 );
@@ -306,7 +301,7 @@ server.tool(
         ],
       };
     } catch (error) {
-      return { content: [{ type: 'text', text: `Error fetching descendants: ${formatError(error)}` }] };
+      return fail(`Error fetching descendants: ${formatError(error)}`);
     }
   },
 );
@@ -346,7 +341,7 @@ server.tool(
         content: [{ type: 'text', text: `Found ${records.length} matching records:\n\n${resultsText}` }],
       };
     } catch (error) {
-      return { content: [{ type: 'text', text: `Error searching records: ${formatError(error)}` }] };
+      return fail(`Error searching records: ${formatError(error)}`);
     }
   },
 );

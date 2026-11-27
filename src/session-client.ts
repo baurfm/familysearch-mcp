@@ -1,6 +1,23 @@
 import { logRequest } from './request-log.js';
 
 const BASE_URL = 'https://www.familysearch.org';
+const REQUEST_TIMEOUT_MS = 30_000;
+
+// FamilySearch tree person IDs look like "KWQS-BBQ" or "PJF4-81Q" (4 + 3-4 alphanumerics).
+export const PERSON_ID_PATTERN = /^[A-Z0-9]{4}-[A-Z0-9]{3,4}$/;
+
+function personPath(personId: string): string {
+  const id = personId.trim().toUpperCase();
+  if (!PERSON_ID_PATTERN.test(id)) {
+    throw new FamilySearchSessionError(`Invalid FamilySearch person ID: "${personId}" (expected e.g. KWQS-BBQ)`, 400);
+  }
+  return encodeURIComponent(id);
+}
+
+// Birth year from a card lifespan such as "1774–1826", "1774–Deceased", "–1755" or "Living".
+function birthYear(lifespan?: string): string | undefined {
+  return lifespan?.split(/[–-]/)[0]?.match(/\d{4}/)?.[0];
+}
 
 export class FamilySearchSessionError extends Error {
   constructor(message: string, public statusCode?: number) {
@@ -85,7 +102,11 @@ export class FamilySearchSessionClient {
     return this.cookies;
   }
 
-  private async request<T>(path: string, params?: Record<string, string | number | boolean | undefined>): Promise<T> {
+  private async request<T>(
+    path: string,
+    params?: Record<string, string | number | boolean | undefined>,
+    extraHeaders?: Record<string, string>,
+  ): Promise<T> {
     if (!this.cookies) {
       throw new FamilySearchSessionError('Not authenticated. Set a browser session cookie first.');
     }
@@ -109,7 +130,10 @@ export class FamilySearchSessionClient {
           Cookie: this.cookieHeader(),
           Referer: 'https://www.familysearch.org/en/',
           'User-Agent': BROWSER_USER_AGENT,
+          ...extraHeaders,
         },
+        // Without a timeout a stalled FamilySearch response (bot protection, network) hangs the tool call forever.
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
     } catch (error) {
       logRequest({ path: logPath, params, ms: Date.now() - started, error: String(error) });
@@ -171,20 +195,31 @@ export class FamilySearchSessionClient {
     return data as T;
   }
 
-  async validateSession(fallback?: {
-    displayName?: string;
-    personId?: string;
-  }): Promise<{ displayName: string; personId: string; cisId: string }> {
-    if (fallback?.personId) {
+  async validateSession(): Promise<{ displayName: string; personId: string; cisId: string }> {
+    // Identity comes from the session itself, never from the previously saved config: otherwise cookies of
+    // another account would be "confirmed" with the old user's name and person ID.
+    const sessionId = this.cookies.match(/(?:^|;\s*)fssessionid=([^;]+)/)?.[1];
+    if (sessionId) {
       try {
-        const person = await this.getPersonCard(fallback.personId);
-        return {
-          displayName: person.name || fallback.displayName || 'Authenticated FamilySearch user',
-          personId: fallback.personId,
-          cisId: person.mePersonCisId || '',
-        };
-      } catch {
-        // Fall through to search-based validation.
+        const data = await this.request<{
+          users?: Array<{ displayName?: string; contactName?: string; personId?: string; id?: string }>;
+        }>('/platform/users/current', undefined, {
+          Accept: 'application/x-fs-v1+json',
+          Authorization: `Bearer ${sessionId}`,
+        });
+        const user = data.users?.[0];
+        if (user) {
+          return {
+            displayName: user.displayName || user.contactName || 'Authenticated FamilySearch user',
+            personId: user.personId || '',
+            cisId: user.id || '',
+          };
+        }
+      } catch (error) {
+        // An expired session must not be masked by the search fallback below.
+        if (error instanceof FamilySearchSessionError && (error.statusCode === 401 || error.statusCode === 403)) {
+          throw error;
+        }
       }
     }
     const data = await this.request<{
@@ -209,11 +244,7 @@ export class FamilySearchSessionClient {
       throw new FamilySearchSessionError('Session cookie is invalid or expired', 401);
     }
 
-    return {
-      displayName: fallback?.displayName || 'Authenticated FamilySearch user',
-      personId: fallback?.personId || '',
-      cisId: '',
-    };
+    return { displayName: 'Authenticated FamilySearch user', personId: '', cisId: '' };
   }
 
   async searchPersons(params: {
@@ -287,13 +318,13 @@ export class FamilySearchSessionClient {
   }
 
   async getPersonCard(personId: string): Promise<PersonCard> {
-    return this.request<PersonCard>(`/service/tree/tree-data/v8/person/${personId}/card`, { treeId: 'PRIVATE' });
+    return this.request<PersonCard>(`/service/tree/tree-data/v8/person/${personPath(personId)}/card`, { treeId: 'PRIVATE' });
   }
 
   async getPersonDetails(personId: string) {
     const [card, notes] = await Promise.all([
       this.getPersonCard(personId),
-      this.request<{ notes?: unknown[] }>(`/service/tree/tree-data/v8/person/${personId}/notes/all`).catch(() => ({ notes: [] })),
+      this.request<{ notes?: unknown[] }>(`/service/tree/tree-data/v8/person/${personPath(personId)}/notes/all`).catch(() => ({ notes: [] })),
     ]);
 
     return { card, notes: notes.notes || [] };
@@ -304,15 +335,15 @@ export class FamilySearchSessionClient {
       parents?: Array<{
         parent1?: PersonSummary;
         parent2?: PersonSummary;
-        children?: PersonSummary[];
+        children?: FamilyChild[];
       }>;
       spouses?: Array<{
         spouse1?: PersonSummary;
         spouse2?: PersonSummary;
-        children?: PersonSummary[];
+        children?: FamilyChild[];
         event?: { details?: { date?: { original?: string }; place?: { localizedText?: string } } };
       }>;
-    }>(`/service/tree/tree-data/r9/family-members/person/${personId}`, {
+    }>(`/service/tree/tree-data/r9/family-members/person/${personPath(personId)}`, {
       includePhotos: true,
       treeId: 'PRIVATE',
     });
@@ -321,7 +352,7 @@ export class FamilySearchSessionClient {
   async getAncestors(personId: string, generations = 4) {
     const gens = Math.min(Math.max(generations, 1), 8);
     const data = await this.request<{ ancestors?: AncestorGeneration[][] }>(
-      `/service/tree/tree-data/r9/portrait-pedigree/${personId}`,
+      `/service/tree/tree-data/r9/portrait-pedigree/${personPath(personId)}`,
       {
         numGenerations: gens,
         treeId: 'PRIVATE',
@@ -337,7 +368,7 @@ export class FamilySearchSessionClient {
     const seen = new Set<string>([personId]);
     const formatPerson = (person?: PersonSummary) => {
       if (!person) return 'Unknown';
-      const year = person.lifespan?.match(/\d{4}/)?.[0] || person.birth?.date?.match(/\d{4}/)?.[0] || '?';
+      const year = birthYear(person.lifespan) || person.birth?.date?.match(/\d{4}/)?.[0] || '?';
       return `${person.name || 'Unknown'} (${year}) [${person.id || '?'}]`;
     };
     const addAncestor = (person: PersonSummary | undefined, generation: number) => {
@@ -374,7 +405,7 @@ export class FamilySearchSessionClient {
 
     const formatPerson = (person?: PersonSummary) => {
       if (!person) return 'Unknown';
-      const year = person.lifespan?.match(/\d{4}/)?.[0] || '?';
+      const year = birthYear(person.lifespan) || '?';
       return `${person.name || 'Unknown'} (${year}) [${person.id || '?'}]`;
     };
 
@@ -386,17 +417,14 @@ export class FamilySearchSessionClient {
       const children = new Map<string, PersonSummary>();
 
       for (const spouseGroup of family.spouses || []) {
-        for (const child of spouseGroup.children || []) {
+        for (const entry of spouseGroup.children || []) {
+          // The family-members service wraps each child: { child: { id, name, lifespan, ... } }.
+          const child = entry.child ?? entry;
           if (child.id) children.set(child.id, child);
         }
       }
 
-      for (const parentGroup of family.parents || []) {
-        for (const child of parentGroup.children || []) {
-          if (child.id && child.id !== currentId) children.set(child.id, child);
-        }
-      }
-
+      // Only children of the person's own couples; family.parents[].children are the person's siblings.
       for (const child of children.values()) {
         lines.push(`${prefix}Child: ${formatPerson(child)}`);
         if (depth < gens && child.id) {
@@ -508,6 +536,8 @@ interface PersonSummary {
   lifespan?: string;
   birth?: { date?: string; place?: string };
 }
+
+type FamilyChild = PersonSummary & { child?: PersonSummary };
 
 interface AncestorGeneration {
   parent1?: PersonSummary;
